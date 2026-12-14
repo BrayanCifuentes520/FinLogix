@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+[[rules]]
+id = "finlogix-test"
+description = "Marcador ficticio para la prueba 1"
+regex = '''FINLOGIX_TEST_[0-9]{12}'''

@@ -1,0 +1,71 @@
+name: FinLogix
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+concurrency:
+  group: finlogix-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Gitleaks
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo zricethezav/gitleaks:v8.24.2 git --redact --log-opts=HEAD .
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validar CloudFormation
+        run: |
+          pip install cfn-lint==1.63.0
+          cfn-lint -r us-east-1 -i W3010 -t storage.yaml template.yaml
+      - name: Pruebas
+        run: |
+          node --check web/main.js
+          cd api
+          pip install -r requirements.txt
+          python -m unittest -v
+      - name: Construir imágenes
+        run: |
+          docker build --pull -t logix-api:tested api
+          docker build --pull -t logix-web:tested web
+      - name: Trivy API
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: logix-api:tested
+          severity: CRITICAL
+          exit-code: '1'
+      - name: Trivy portal
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: logix-web:tested
+          severity: CRITICAL
+          exit-code: '1'
+      - run: docker save logix-api:tested logix-web:tested | gzip > images.gz
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: images
+          path: images.gz
+          retention-days: 1
+  deploy:
+    needs: gates
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    environment: academy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: images
+      - name: Desplegar y esperar destinos saludables
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+          AWS_DEFAULT_REGION: us-east-1
+          CLIENT: ${{ vars.CLIENT_CIDR }}
+          PROFILE: ${{ vars.INSTANCE_PROFILE }}
+        run: bash deploy.sh

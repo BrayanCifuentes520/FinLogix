@@ -1,0 +1,444 @@
+Parameters:
+  Bucket:
+    Type: String
+  Release:
+    Type: String
+    AllowedPattern: '[a-f0-9]{40}'
+  Digest:
+    Type: String
+    AllowedPattern: '[a-f0-9]{64}'
+  Client:
+    Type: String
+    AllowedPattern: '[0-9.]+/32'
+  Image:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  ExistingProfile:
+    Type: String
+    Default: ''
+AWSTemplateFormatVersion: '2010-09-09'
+Resources:
+  Network:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+  Gateway:
+    Type: AWS::EC2::InternetGateway
+    Properties: {}
+  Attach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId:
+        Ref: Network
+      InternetGatewayId:
+        Ref: Gateway
+  Routes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId:
+        Ref: Network
+  Internet:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId:
+        Ref: Routes
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId:
+        Ref: Gateway
+    DependsOn: Attach
+  PublicA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: Network
+      AvailabilityZone: us-east-1a
+      CidrBlock: 10.20.1.0/24
+      MapPublicIpOnLaunch: true
+  PublicALink:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId:
+        Ref: Routes
+      SubnetId:
+        Ref: PublicA
+  PublicB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: Network
+      AvailabilityZone: us-east-1b
+      CidrBlock: 10.20.2.0/24
+      MapPublicIpOnLaunch: true
+  PublicBLink:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId:
+        Ref: Routes
+      SubnetId:
+        Ref: PublicB
+  AppA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: Network
+      AvailabilityZone: us-east-1a
+      CidrBlock: 10.20.3.0/24
+      MapPublicIpOnLaunch: true
+  AppALink:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId:
+        Ref: Routes
+      SubnetId:
+        Ref: AppA
+  AppB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId:
+        Ref: Network
+      AvailabilityZone: us-east-1b
+      CidrBlock: 10.20.4.0/24
+      MapPublicIpOnLaunch: true
+  AppBLink:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId:
+        Ref: Routes
+      SubnetId:
+        Ref: AppB
+  Edge:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Test client
+      VpcId:
+        Ref: Network
+      SecurityGroupIngress:
+      - IpProtocol: tcp
+        FromPort: 80
+        ToPort: 80
+        CidrIp:
+          Ref: Client
+      SecurityGroupEgress:
+      - IpProtocol: tcp
+        FromPort: 8000
+        ToPort: 8000
+        CidrIp: 10.20.0.0/16
+      - IpProtocol: tcp
+        FromPort: 8080
+        ToPort: 8080
+        CidrIp: 10.20.0.0/16
+  Nodes:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: From ALB only
+      VpcId:
+        Ref: Network
+      SecurityGroupIngress:
+      - IpProtocol: tcp
+        FromPort: 8000
+        ToPort: 8000
+        SourceSecurityGroupId:
+          Fn::GetAtt:
+          - Edge
+          - GroupId
+      - IpProtocol: tcp
+        FromPort: 8080
+        ToPort: 8080
+        SourceSecurityGroupId:
+          Fn::GetAtt:
+          - Edge
+          - GroupId
+      SecurityGroupEgress:
+      - IpProtocol: tcp
+        FromPort: 443
+        ToPort: 443
+        CidrIp: 0.0.0.0/0
+  Login:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      GenerateSecretString:
+        PasswordLength: 40
+        ExcludePunctuation: true
+  Signing:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      GenerateSecretString:
+        PasswordLength: 40
+        ExcludePunctuation: true
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal:
+            Service: ec2.amazonaws.com
+          Action: sts:AssumeRole
+      Policies:
+      - PolicyName: ReadRelease
+        PolicyDocument:
+          Version: '2012-10-17'
+          Statement:
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource:
+              Fn::Sub: arn:aws:s3:::${Bucket}/releases/${Release}/*
+          - Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource:
+            - Ref: Login
+            - Ref: Signing
+    Condition: Custom
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+      - Ref: Role
+    Condition: Custom
+  LaunchA:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId:
+          Ref: Image
+        InstanceType: t3.micro
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        IamInstanceProfile:
+          Name:
+            Fn::If:
+            - Custom
+            - Ref: Profile
+            - Ref: ExistingProfile
+        SecurityGroupIds:
+        - Fn::GetAtt:
+          - Nodes
+          - GroupId
+        UserData:
+          Fn::Base64:
+            Fn::Sub: '#!/bin/bash
+
+              set -euo pipefail
+
+              export AWS_DEFAULT_REGION=us-east-1
+
+              dnf -y install docker
+
+              systemctl enable --now docker
+
+              if aws iam list-roles --max-items 1 --query "length(Roles)" >/dev/null; then echo "IAM TEST: ListRoles permitido, revisar"; else
+              echo "IAM TEST: comprobar AccessDenied en el error anterior"; fi
+
+              aws s3 cp s3://${Bucket}/releases/${Release}/images.gz /var/tmp/images.gz
+
+              echo ''${Digest}  /var/tmp/images.gz'' | sha256sum -c -
+
+              docker load -i /var/tmp/images.gz
+
+              rm /var/tmp/images.gz
+
+              export LOGIN_PASSWORD=$(aws secretsmanager get-secret-value --secret-id ''${Login}'' --query SecretString --output text)
+
+              export SIGNING_KEY=$(aws secretsmanager get-secret-value --secret-id ''${Signing}'' --query SecretString --output text)
+
+              test -n "$LOGIN_PASSWORD" && test -n "$SIGNING_KEY" || exit 1
+
+              docker rm -f api web || true
+
+              docker run -d --restart always --name api --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges -p 8000:8000
+              -e LOGIN_PASSWORD -e SIGNING_KEY -e ZONE=us-east-1a logix-api:tested
+
+              docker run -d --restart always --name web --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges -p 8080:8080
+              logix-web:tested
+
+              '
+  NodeA:
+    Type: AWS::EC2::Instance
+    Properties:
+      SubnetId:
+        Ref: AppA
+      LaunchTemplate:
+        LaunchTemplateId:
+          Ref: LaunchA
+        Version:
+          Fn::GetAtt:
+          - LaunchA
+          - LatestVersionNumber
+      Tags:
+      - Key: Name
+        Value: FinLogix-A
+    DependsOn:
+    - Internet
+    - AppALink
+  LaunchB:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId:
+          Ref: Image
+        InstanceType: t3.micro
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        IamInstanceProfile:
+          Name:
+            Fn::If:
+            - Custom
+            - Ref: Profile
+            - Ref: ExistingProfile
+        SecurityGroupIds:
+        - Fn::GetAtt:
+          - Nodes
+          - GroupId
+        UserData:
+          Fn::Base64:
+            Fn::Sub: '#!/bin/bash
+
+              set -euo pipefail
+
+              export AWS_DEFAULT_REGION=us-east-1
+
+              dnf -y install docker
+
+              systemctl enable --now docker
+
+              if aws iam list-roles --max-items 1 --query "length(Roles)" >/dev/null; then echo "IAM TEST: ListRoles permitido, revisar"; else
+              echo "IAM TEST: comprobar AccessDenied en el error anterior"; fi
+
+              aws s3 cp s3://${Bucket}/releases/${Release}/images.gz /var/tmp/images.gz
+
+              echo ''${Digest}  /var/tmp/images.gz'' | sha256sum -c -
+
+              docker load -i /var/tmp/images.gz
+
+              rm /var/tmp/images.gz
+
+              export LOGIN_PASSWORD=$(aws secretsmanager get-secret-value --secret-id ''${Login}'' --query SecretString --output text)
+
+              export SIGNING_KEY=$(aws secretsmanager get-secret-value --secret-id ''${Signing}'' --query SecretString --output text)
+
+              test -n "$LOGIN_PASSWORD" && test -n "$SIGNING_KEY" || exit 1
+
+              docker rm -f api web || true
+
+              docker run -d --restart always --name api --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges -p 8000:8000
+              -e LOGIN_PASSWORD -e SIGNING_KEY -e ZONE=us-east-1b logix-api:tested
+
+              docker run -d --restart always --name web --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges -p 8080:8080
+              logix-web:tested
+
+              '
+  NodeB:
+    Type: AWS::EC2::Instance
+    Properties:
+      SubnetId:
+        Ref: AppB
+      LaunchTemplate:
+        LaunchTemplateId:
+          Ref: LaunchB
+        Version:
+          Fn::GetAtt:
+          - LaunchB
+          - LatestVersionNumber
+      Tags:
+      - Key: Name
+        Value: FinLogix-B
+    DependsOn:
+    - Internet
+    - AppBLink
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Scheme: internet-facing
+      Subnets:
+      - Ref: PublicA
+      - Ref: PublicB
+      SecurityGroups:
+      - Fn::GetAtt:
+        - Edge
+        - GroupId
+    DependsOn: Attach
+  Web:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId:
+        Ref: Network
+      Protocol: HTTP
+      Port: 8080
+      HealthCheckPath: /
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Targets:
+      - Id:
+          Ref: NodeA
+      - Id:
+          Ref: NodeB
+  Api:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId:
+        Ref: Network
+      Protocol: HTTP
+      Port: 8000
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Targets:
+      - Id:
+          Ref: NodeA
+      - Id:
+          Ref: NodeB
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn:
+        Ref: Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+      - Type: forward
+        TargetGroupArn:
+          Ref: Web
+  Backend:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn:
+        Ref: Listener
+      Priority: 1
+      Conditions:
+      - Field: path-pattern
+        Values:
+        - /api/*
+        - /health
+      Actions:
+      - Type: forward
+        TargetGroupArn:
+          Ref: Api
+Outputs:
+  DNS:
+    Value:
+      Fn::GetAtt:
+      - Alb
+      - DNSName
+  LoginSecretId:
+    Value:
+      Ref: Login
+  ApiGroup:
+    Value:
+      Ref: Api
+  WebGroup:
+    Value:
+      Ref: Web
+Conditions:
+  Custom:
+    Fn::Equals:
+    - Ref: ExistingProfile
+    - ''
