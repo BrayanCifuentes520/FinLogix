@@ -67,6 +67,7 @@ Resources:
       S3BucketName:
         Ref: Artifacts
       IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
     DependsOn: BucketPolicy
 Outputs:
   Bucket:
